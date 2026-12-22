@@ -1,7 +1,7 @@
 {
   "author": "CandleSmartHome.com",
   "content_scripts": [],
-  "description": "Airplay audio streaming. Stream music from your iPhone or Mac laptop to your Candle controller speakers.",
+  "description": "AirPlay audio streaming and wireless display. Stream music from your iPhone or Mac to your Candle controller speakers, or use the screen of the controller as a wireless display for your Mac. The wireless display can be switched on with the Airport thing.",
   "gateway_specific_settings": {
     "webthings": {
       "exec": "python3 {path}/main.py",
@@ -17,13 +17,13 @@
   "name": "Airport",
   "options": {
     "default": {
-      "Video": false
+      "Video PIN": ""
     },
     "schema": {
       "properties": {
-        "Video": {
-          "description": "Airplay screen mirroring. Supports audio, but cannot be used to stream audio only. This ability is no longer being developed because it doesn't work well. It might not work.",
-          "type": "boolean"
+        "Video PIN": {
+          "description": "The PIN for the wireless display, which you can switch on with the Airport thing. Optional. A PIN of four digits (not 0000) that a device has to enter the first time it connects to the display. If you change the PIN, all devices have to enter it again. Leave this empty to let every device on your network use the display.",
+          "type": "string"
         },
         "Debugging": {
           "description": "Advanced. Debugging allows you to diagnose any issues with the add-on. If enabled it will result in a lot more debug data in the internal log (which can be found under settings -> developer -> view internal logs).",
@@ -35,7 +35,7 @@
     }
   },
   "short_name": "Airport",
-  "version": "2.0.4",
+  "version": "2.1.0",
   "web_accessible_resources": [
     "images/menu-icon.svg"
   ]

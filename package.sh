@@ -32,12 +32,13 @@ pip3 install -r requirements.txt -t lib --no-cache --no-binary :all: --no-cache 
 chmod +x ./shairport64/shairport
 chmod +x ./shairport64/metadata_reader
 chmod +x ./shairport64/nqptp
+chmod +x ./uxplay/uxplay
 
-cp -r pkg images shairport shairport64 rpiplay LICENSE *.json *.py package/
+cp -r pkg images shairport64 uxplay licenses LICENSE *.md *.json *.py package/
 find package -type f -name '*.pyc' -delete
 find package -type f -name '._*' -delete
 find package -type d -empty -delete
-rm -rf package/pkg/pycache
+find package -type d -name '__pycache__' -prune -exec rm -rf {} +
 
 # Generate checksums
 echo "generating checksums"

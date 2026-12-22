@@ -3,18 +3,20 @@
 # built shairport-sync with: 
 # ./configure --sysconfdir=/home/pi/.webthings/data/airport --with-alsa --with-soxr --with-avahi --with-ssl=openssl --with-airplay-2 --with-libdaemon
 
-# built nqptp wit default options
+# built nqptp with default options
 
 import re
 import os
 import sys
+import stat
+import base64
+import select
 sys.path.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib'))
 
 # Allows Pipewire audio to work
 os.environ["XDG_RUNTIME_DIR"] = "/run/user/1000"
 os.environ["DBUS_SESSION_BUS_ADDRESS"] = "unix:path=/run/user/1000/bus"
 
-from time import sleep
 import json
 import socket
 import threading
@@ -22,6 +24,13 @@ import subprocess
 
 
 from gateway_addon import Database, Adapter, Device, Property
+
+try:
+    from .video_receiver import VideoReceiver
+except Exception as ex:
+    # Audio streaming should keep working if there is a problem with the video part
+    print("Error: Airport video receiver is not available: " + str(ex))
+    VideoReceiver = None
 
 _TIMEOUT = 3
 
@@ -35,7 +44,7 @@ if 'WEBTHINGS_HOME' in os.environ:
 
 
 class AirportAdapter(Adapter):
-    """Adapter for Airplay"""
+    """Adapter for AirPlay"""
 
     def __init__(self, verbose=True):
         """
@@ -56,8 +65,8 @@ class AirportAdapter(Adapter):
         #self.pairing = False
         self.DEBUG = False
         self.audio = True
-        self.video = False
-        self.rpiplay_debug = ""
+        self.video_pin = ''
+        self.video_receiver = None
 
         self.addon_path = os.path.join(self.user_profile['addonsDir'], self.addon_name)
         self.data_dir = os.path.join(self.user_profile['dataDir'], self.addon_name)
@@ -66,23 +75,22 @@ class AirportAdapter(Adapter):
         if not os.path.isdir(self.data_dir):
             os.system('mkdir -p ' + str(self.data_dir))
         
-        # get system bits 32/64
-        self.bits = 32
-        bits_extension = ""
+        # Get configuration
         try:
-            bits_check = run_command('getconf LONG_BIT')
-            self.bits = int(bits_check)
+            self.add_from_config()
+        except Exception as ex:
+            print("Error loading config: " + str(ex))
+
+        # Shairport-sync is only included as a 64 bit binary
+        self.bits = 64
+        try:
+            self.bits = int(run_command('getconf LONG_BIT'))
         except Exception as ex:
             print("caught error getting bits of system: " + str(ex))
         if self.DEBUG:
             print("System bits: " + str(self.bits))
-        
-        self.bits_extension = ""
-        if self.bits == 64:
-            self.bits_extension = "64"
-        
-        # Get resolution of display
-        
+        if self.bits != 64:
+            print("Error: Airport requires a 64 bit system. Audio streaming will not be available.")
         
         self.pipewire_enabled = False
         if '/pipewire' in str(run_command('ps aux | grep pipewire')):
@@ -101,15 +109,22 @@ class AirportAdapter(Adapter):
             with open(self.persistence_file_path) as f:
                 self.persistent_data = json.load(f)
                 if self.DEBUG:
-                    print("Persistent data was loaded succesfully.")
+                    print("Persistent data was loaded successfully.")
         except:
             #print("Could not load persistent data (if you just installed the add-on then this is normal)")
-            self.persistent_data = {'audio_output': str(self.audio_controls[0]['human_device_name']) ,'video_audio_output':'analog'}
+            default_audio_output = ''
+            if len(self.audio_controls) > 0:
+                default_audio_output = str(self.audio_controls[0]['human_device_name'])
+            self.persistent_data = {'audio_output': default_audio_output}
         
         
         if not 'state' in self.persistent_data:
             self.persistent_data['state'] = True
             self.save_persistent_data()
+        
+        # The wireless display. It uses quite some memory, so it is off until the user switches it on.
+        if not 'screen' in self.persistent_data:
+            self.persistent_data['screen'] = False
         
         if self.DEBUG:
             print("persistent data: " + str(self.persistent_data))
@@ -118,15 +133,13 @@ class AirportAdapter(Adapter):
         
         
         kill_process('shairport')
-        if self.bits == 64:
-            kill_process('nqptp')
-        kill_process('rpiplay')
+        kill_process('nqptp')
 
         # SHAIRPORT
-        self.shairport_library_path = os.path.join(self.addon_path, 'shairport' + self.bits_extension) # will either point to the shairport or shairport64 directory
+        self.shairport_library_path = os.path.join(self.addon_path, 'shairport64')
         self.shairport_path = os.path.join(self.shairport_library_path, 'shairport') # binary
         
-        self.shairport_default_conf_path = os.path.join(self.addon_path, 'shairport', 'shairport_default.conf')
+        self.shairport_default_conf_path = os.path.join(self.shairport_library_path, 'shairport_default.conf')
         self.shairport_conf_path = os.path.join(self.data_dir,'shairport.conf') # The default file is modified and copied into this file
         
         # export LD_LIBRARY_PATH=$LD_LIBRARY_PATH:/your/custom/path/
@@ -134,12 +147,11 @@ class AirportAdapter(Adapter):
         # /lib/ld-linux.so.2 --library-path PATH EXECUTABLE
         # /lib/ld-linux-aarch64.so.1 --library-path /home/pi/.webthings/addons/airport/shairport64
         
-        if self.bits == 64 and os.path.isfile('/lib/ld-linux-aarch64.so.1'):
-            self.shairport_start_command = "cd /; /lib/ld-linux-aarch64.so.1 --library-path " + str(self.shairport_library_path) + " "  + self.shairport_path   # -j -c " + self.shairport_conf_path
-        elif os.path.isfile('/lib/ld-linux-armhf.so.3'):
-            self.shairport_start_command = "cd /; /lib/ld-linux-armhf.so.3 --library-path " + str(self.shairport_library_path) + " "  + self.shairport_path   # -j -c " + self.shairport_conf_path
+        if os.path.isfile('/lib/ld-linux-aarch64.so.1'):
+            self.shairport_start_command = "cd /; /lib/ld-linux-aarch64.so.1 --library-path " + str(self.shairport_library_path) + " "  + self.shairport_path
         else:
-            self.shairport_start_command = "cd /; LD_LIBRARY_PATH=" + str(self.shairport_library_path) + " "  + self.shairport_path   # -j -c " + self.shairport_conf_path
+            self.shairport_start_command = "cd /; LD_LIBRARY_PATH=" + str(self.shairport_library_path) + " "  + self.shairport_path
+        self.shairport_start_command += " -c " + str(self.shairport_conf_path)
         if self.DEBUG:
             self.shairport_start_command += " -v"
         if self.pipewire_enabled:
@@ -149,23 +161,13 @@ class AirportAdapter(Adapter):
         self.nqptp_path = os.path.join(self.shairport_library_path, 'nqptp') # binary
         self.nqptp_start_command = "LD_LIBRARY_PATH='" + self.shairport_library_path + "' sudo "  + self.nqptp_path + " &"
         
-        self.metadata_reader_path = os.path.join(self.shairport_library_path,'metadata_reader')
-        self.metadata_reader_command = self.metadata_reader_path + ' < /tmp/shairport-sync-metadata'
+        # Shairport-sync writes song metadata to this named pipe. The path is also set in shairport.conf
+        self.metadata_pipe_path = '/tmp/shairport-sync-metadata'
         
         
-        os.system("chmod +x " + str(self.metadata_reader_path))
         os.system("chmod +x " + str(self.shairport_path))
-        if self.bits == 64:
-            os.system("chmod +x " + str(self.nqptp_path))
+        os.system("chmod +x " + str(self.nqptp_path))
         
-        
-        # RPIPLAY
-        self.video_audio_output_options = ['off','analog','hdmi']
-        self.rpiplay_path = os.path.join(self.addon_path, 'rpiplay', 'rpiplay')
-        self.rpiplay_library_path = os.path.join(self.addon_path, 'rpiplay')
-        
-        if os.path.isfile(self.rpiplay_path):
-            os.system("chmod +x " + str(self.rpiplay_path))
         
         # Get hostname
         try:
@@ -177,12 +179,6 @@ class AirportAdapter(Adapter):
             self.hostname = 'Candle'
                 
         
-        # Get configuration
-        try:
-            self.add_from_config()
-        except Exception as ex:
-            print("Error loading config: " + str(ex))
-
         
         # TODO: DEV TEMPORARY    
         #self.DEBUG = True
@@ -191,12 +187,11 @@ class AirportAdapter(Adapter):
         
         self.metadata = {"artist":"","album":"","title":""}
         
-        if os.path.isfile(self.metadata_reader_path):
-            if self.DEBUG:
-                print("starting metadata reader thread")
-            self.metadata_reader_thread = threading.Thread(target=self.metadata_reader)
-            self.metadata_reader_thread.daemon = True
-            self.metadata_reader_thread.start()
+        if self.DEBUG:
+            print("starting metadata reader thread")
+        self.metadata_reader_thread = threading.Thread(target=self.metadata_reader)
+        self.metadata_reader_thread.daemon = True
+        self.metadata_reader_thread.start()
         
 
         # create list of human readable audio-only output options for Shairport-sync
@@ -207,8 +202,7 @@ class AirportAdapter(Adapter):
 
         # Create Airport device
         try:
-            #airport_device = AirportDevice(self, self.audio_output_options, self.video_audio_output_options)
-            airport_device = AirportDevice(self, self.audio_output_options, self.video_audio_output_options)
+            airport_device = AirportDevice(self, self.audio_output_options)
             #print("airport device: " + str(airport_device));
             self.handle_device_added( airport_device )
             if self.DEBUG:
@@ -233,24 +227,16 @@ class AirportAdapter(Adapter):
             self.set_audio_output()
         
         
-        if self.video: # and self.bits = 32:
-            if self.DEBUG:
-                print("Enabling RPiPlay airplay video receiver")
-            
-            self.screen_width  = run_command('cat /sys/class/graphics/fb0/virtual_size | cut -d, -f1')
-            self.screen_height = run_command('cat /sys/class/graphics/fb0/virtual_size | cut -d, -f2')
-            
-            if self.screen_width.startswith('Error'):
-                if self.DEBUG:
-                    print("Error getting display size")
-                self.screen_width = 1920
-                self.screen_height = 1080
-
-            if self.DEBUG:
-                print("Detected display size:")
-                print(self.screen_width)
-                print(self.screen_height)
-            self.set_video_audio_output(str(self.persistent_data['video_audio_output']))
+        # The video receiver runs in its own thread, so it cannot delay the audio part
+        try:
+            if VideoReceiver != None:
+                self.video_receiver = VideoReceiver(str(self.hostname) + ' screen', self.addon_path, self.data_dir, self.video_pin, self.pipewire_enabled, self.DEBUG, self.handle_screen_failure)
+                if self.persistent_data['screen'] != True:
+                    self.video_receiver.clean_up_leftovers()
+        except Exception as ex:
+            print("Error preparing video receiver: " + str(ex))
+        if self.persistent_data['screen'] == True:
+            self.set_screen(True)
 
         if self.DEBUG:
             print("End of Airport adapter init process")
@@ -261,49 +247,76 @@ class AirportAdapter(Adapter):
 
 
     def metadata_reader(self):
+        """Read song metadata from the Shairport-sync pipe until the add-on stops."""
         while not self.thread_should_stop.is_set():
-            if os.path.isfile('/tmp/shairport-sync-metadata') and self.devices['airport'] != None:
-                metadata_output = run_command(self.metadata_reader_command,1)
-                if isinstance(metadata_output,str) and len(metadata_output) > 20:
-                    if self.DEBUG:
-                        print("\nmetadata_reader output: \n" + str(metadata_output))
-                    
-                    new_metadata = {"artist":"","album":"","title":""}
-                    
-                    for line in metadata_output.splitlines():
-                        if line.startswith('Artist: "'):
-                            line = line.replace('Artist: "','').strip().rstrip()
-                            line = line[:-2]
-                            if self.metadata['artist'] != line:
-                                new_metadata['artist'] = line
-                        
-                        elif line.startswith('Album Name: "'):
-                            line = line.replace('Album Name: "','').strip().rstrip()
-                            line = line[:-2]
-                            if self.metadata['album'] != line:
-                                new_metadata['album'] = line
-                        
-                        elif line.startswith('Title: "'):
-                            line = line.replace('Title: "','').strip().rstrip()
-                            line = line[:-2]
-                            if self.metadata['title'] != line:
-                                new_metadata['title'] = line
-                    
-                    if new_metadata["artist"] != "" or new_metadata["album"] != "" or new_metadata["title"] != "":
-                        self.metadata = new_metadata
-                        self.devices['airport'].properties['artist'].update( self.metadata['artist'] )
-                        self.devices['airport'].properties['album'].update( self.metadata['album'] )
-                        self.devices['airport'].properties['title'].update( self.metadata['title'] )
-                        if self.DEBUG:
-                            print("metadata changed to: ", json.dumps(self.metadata,indent=2))
-                        
-            else:
-                sleep(0.5)
-            sleep(0.1)
+            pipe = None
+            try:
+                if os.path.exists(self.metadata_pipe_path) and stat.S_ISFIFO(os.stat(self.metadata_pipe_path).st_mode):
+                    # Read-write keeps the pipe open when Shairport-sync closes its end between items
+                    pipe = os.open(self.metadata_pipe_path, os.O_RDWR | os.O_NONBLOCK)
+                    self.read_metadata_pipe(pipe)
+            except Exception as ex:
+                if self.DEBUG:
+                    print("caught error in metadata_reader: " + str(ex))
+            finally:
+                if pipe is not None:
+                    os.close(pipe)
+            self.thread_should_stop.wait(0.5)
         
         if self.DEBUG:
             print("metadata_reader is beyond while loop")
         
+
+    def read_metadata_pipe(self, pipe):
+        """Handle metadata items until the pipe is removed or replaced."""
+        item_pattern = re.compile(rb'<item><type>([0-9a-fA-F]{8})</type><code>([0-9a-fA-F]{8})</code><length>\d+</length>(?:\s*<data encoding="base64">([^<]*)</data>)?\s*</item>')
+        keys = {b'asar':'artist', b'asal':'album', b'minm':'title'}
+        pending = None # Collects the metadata of one song, between the 'mdst' and 'mden' codes
+        data = b''
+        
+        while not self.thread_should_stop.is_set():
+            readable, _, _ = select.select([pipe], [], [], 1)
+            if not readable:
+                if not os.path.exists(self.metadata_pipe_path) or os.stat(self.metadata_pipe_path).st_ino != os.fstat(pipe).st_ino:
+                    return
+                continue
+            data += os.read(pipe, 65536)
+            
+            # Only parse complete items. The remainder is kept for the next round.
+            end = data.rfind(b'</item>')
+            if end == -1:
+                continue
+            end += len(b'</item>')
+            complete = data[:end]
+            data = data[end:]
+            
+            for item_type, code, payload in item_pattern.findall(complete):
+                item_type = bytes.fromhex(item_type.decode())
+                code = bytes.fromhex(code.decode())
+                
+                if item_type == b'ssnc' and code == b'mdst':
+                    pending = {"artist":"","album":"","title":""}
+                elif item_type == b'ssnc' and code == b'mden':
+                    if pending is not None:
+                        self.update_metadata(pending)
+                    pending = None
+                elif item_type == b'core' and code in keys:
+                    value = base64.b64decode(payload).decode('utf-8', 'replace')
+                    if pending is not None:
+                        pending[keys[code]] = value
+                    else:
+                        self.update_metadata({keys[code]: value})
+
+
+    def update_metadata(self, new_metadata):
+        self.metadata.update(new_metadata)
+        if self.DEBUG:
+            print("metadata changed to: ", json.dumps(self.metadata,indent=2))
+        airport_device = self.devices.get('airport')
+        if airport_device != None:
+            for key in self.metadata:
+                airport_device.properties[key].update( self.metadata[key] )
+
 
 
     def unload(self):
@@ -312,9 +325,9 @@ class AirportAdapter(Adapter):
         self.running = False
         self.thread_should_stop.set()
         kill_process('shairport')
-        if self.bits == 64:
-            kill_process('nqptp')
-        kill_process('rpiplay')
+        kill_process('nqptp')
+        if self.video_receiver != None:
+            self.video_receiver.stop()
         
 
             
@@ -342,16 +355,10 @@ class AirportAdapter(Adapter):
                 self.DEBUG = bool(config['Debugging'])
                 
                 if self.DEBUG:
-                    self.rpiplay_debug = " -vv"
-                    
-                if self.DEBUG:
                     print("Debugging is set to: " + str(self.DEBUG))
         
-            if 'Video' in config:
-                self.video = bool(config['Video'])
-            else:
-                if self.DEBUG:
-                    print("Video was not in config")
+            if 'Video PIN' in config:
+                self.video_pin = config['Video PIN'] # checked by the video receiver
                 
         except Exception as ex:
             print("add_from_config: caught error loading preferences: " + str(ex))
@@ -367,22 +374,28 @@ class AirportAdapter(Adapter):
         #    print("Audio config error:" + str(ex))
 
     
-    # Deprecated    
-    def change_shairport_config(self, original,replacement):
-        if os.path.isfile(self.shairport_default_conf_path):
-            f = open(self.shairport_default_conf_path,'r')
+    def write_shairport_config(self, option=None):
+        """Create shairport.conf from the default file. option is the audio control to use, if any."""
+        with open(self.shairport_default_conf_path,'r') as f:
             filedata = f.read()
-            f.close()
-
-            newdata = filedata.replace(original,replacement)
-
-            f = open(self.shairport_conf_path,'w')
-            f.write(newdata)
-            f.close()
-        else:
-            if self.DEBUG:
-                print("ERROR: shairport config file does not exist: ", self.shairport_default_conf_path)
-    
+        
+        replacements = [
+            ('//	enabled = "yes";', '	enabled = "yes";'), # metadata
+            ('//	include_cover_art = "yes";', '	include_cover_art = "no";'), # not used by this add-on
+            ('//	pipe_name = "/tmp/shairport-sync-metadata";', '	pipe_name = "' + self.metadata_pipe_path + '";'),
+        ]
+        if option != None:
+            replacements.append(('//	output_device = "default";', '	output_device = "plughw:CARD=' + str(option["simple_card_name"]) + ',DEV=' + str(option["device_id"]) + '";'))
+            if option["control_name"] != 'none':
+                replacements.append(('//	mixer_control_name = "PCM";', '	mixer_control_name = "' + str(option["control_name"]) + '";'))
+        
+        for original, replacement in replacements:
+            if original not in filedata:
+                print("Error, setting not found in default shairport config: " + original)
+            filedata = filedata.replace(original,replacement)
+        
+        with open(self.shairport_conf_path,'w') as f:
+            f.write(filedata)
 
 
 
@@ -398,6 +411,37 @@ class AirportAdapter(Adapter):
 
 
 
+    def set_screen(self,new_state):
+        """Switch the wireless display on or off. This does not wait until it has started or stopped."""
+        self.save_screen_state(bool(new_state))
+        try:
+            if self.video_receiver == None:
+                if new_state:
+                    print("Error: the wireless display is not available")
+                    self.save_screen_state(False)
+            elif new_state:
+                self.video_receiver.start()
+            else:
+                self.video_receiver.stop(wait=False)
+        except Exception as ex:
+            print("Error switching wireless display: " + str(ex))
+
+
+    def handle_screen_failure(self):
+        """Called by the video receiver if it cannot start. It has already printed the reason."""
+        self.save_screen_state(False)
+
+
+    def save_screen_state(self,new_state):
+        if new_state != self.persistent_data['screen']:
+            self.persistent_data['screen'] = new_state
+            self.save_persistent_data()
+        airport_device = self.devices.get('airport')
+        if airport_device != None:
+            airport_device.properties['screen'].update(new_state)
+
+
+
     def set_audio_output(self, selection=None):
         if self.DEBUG:
             print("in set_audio_output.  Selection: ", selection)
@@ -407,9 +451,14 @@ class AirportAdapter(Adapter):
             done = kill_process('shairport')
             done = kill_process('nqptp')
             
-            if self.pipewire_enabled == False and selection != None:
+            selected_option = None
+            if self.pipewire_enabled == False:
+                if selection == None:
+                    wanted_output = self.persistent_data.get('audio_output')
+                else:
+                    wanted_output = str(selection)
                 if self.DEBUG:
-                    print("Setting shairport selection to: " + str(selection))
+                    print("Setting shairport selection to: " + str(wanted_output))
                 
                 # Get the latest audio controls
                 self.audio_controls = get_audio_controls()
@@ -417,93 +466,41 @@ class AirportAdapter(Adapter):
                     print(self.audio_controls)
                 
                 for option in self.audio_controls:
-                    if str(option['human_device_name']) == str(selection):
-                        if self.DEBUG:
-                            print("Changing Shairport audio output")
-                        # Set selection in persistence data
-                        self.persistent_data['audio_output'] = str(selection)
-                        #print("persistent_data is now: " + str(self.persistent_data))
-                        self.save_persistent_data()
-                    
-                        
-                    
-                        try:
-                            # Create a clean default config file to start with
-                            os.system('rm ' + self.shairport_conf_path)
+                    if str(option['human_device_name']) == str(wanted_output):
+                        selected_option = option
+                        break
+            
+            try:
+                self.write_shairport_config(selected_option)
+            except Exception as ex:
+                print("Error changing shairport settings file:" + str(ex))
+            
+            if selection != None and selected_option != None:
+                # Set selection in persistence data
+                self.persistent_data['audio_output'] = str(selection)
+                self.save_persistent_data()
                 
-                            os.system('cp ' + self.shairport_default_conf_path + ' ' + self.shairport_conf_path)
-                
-                            self.change_shairport_config('//	output_device = "default";','output_device = "plughw:CARD=' + str(option["simple_card_name"]) + ',DEV=' + str(option["device_id"]) + '";')
-                            # TODO: is this replacing a commented line?:
-                            self.change_shairport_config('//	mixer_control_name = "PCM";','//	mixer_control_name = "' + str(option["control_name"]) + '";')
-                        except Exception as ex:
-                            print("Error changing shairport settings file:" + str(ex))
-        
-                        #if self.DEBUG:
-                        #    print("new selection on thing: " + str(selection))
-
-                        try:
-                            #if self.DEBUG:
-                            #    print("self.devices = " + str(self.devices))
-                            if self.devices['airport'] != None:
-                                self.devices['airport'].properties['audio output'].update( str(selection) )
-                        except Exception as ex:
-                            print("Error setting new audio output selection:" + str(ex))
+                try:
+                    if self.devices['airport'] != None:
+                        self.devices['airport'].properties['audio output'].update( str(selection) )
+                except Exception as ex:
+                    print("Error setting new audio output selection:" + str(ex))
         
         
-            if self.persistent_data['state'] == True:
+            if self.persistent_data['state'] == True and self.bits == 64:
                 #print("starting shairport")
-                if self.bits == 64:
-                    if self.DEBUG:
-                        print("starting nqptp binary with command: ", self.nqptp_start_command)
-                    os.system(self.nqptp_start_command)
+                if self.DEBUG:
+                    print("starting nqptp binary with command: ", self.nqptp_start_command)
+                os.system(self.nqptp_start_command)
             
                 if self.DEBUG:
-                    print("starting shairport binary wih command: ", self.shairport_start_command)
-                os.system(self.shairport_start_command)
+                    print("starting shairport binary with command: ", self.shairport_start_command)
+                os.system(self.shairport_start_command + " &") # run in the background, otherwise this blocks until shairport stops
                 
         except Exception as ex:
             print("Error in set_audio_output: " + str(ex))
                 
         
-        
-
-    def set_video_audio_output(self, selection):
-        if self.DEBUG:
-            print("Setting rpiplay audio output selection to: " + str(selection))
-            
-        try:
-            self.persistent_data['video_audio_output'] = str(selection)
-            self.save_persistent_data()
-        
-            self.rpiplay_start_command = "LD_LIBRARY_PATH='" + self.rpiplay_library_path + "' "  + str(self.rpiplay_path) + str(self.rpiplay_debug) + " -l -a " + str(selection) + " -b auto -n '" + str(self.hostname) + " video' -w " + str(self.screen_width.rstrip()) + " -h " + str(self.screen_height.rstrip()) + " &" 
-            if self.DEBUG:
-                print("rpiplay_start_command = " + self.rpiplay_start_command)
-            
-            try:
-                # Kill the old rpiplay server
-                done = kill_process('rpiplay')
-                
-                # start the new rpiplay server
-                if self.DEBUG:
-                    print("starting rpiplay")
-                #run_command( self.rpiplay_start_command )
-                os.system(self.rpiplay_start_command)
-                
-            except Exception as ex:
-                if self.DEBUG:
-                    print("Error restarting rpiplay:" + str(ex))
-            
-            try:
-                if self.devices['airport'] != None:
-                    self.devices['airport'].properties['video audio output'].update( str(selection) )
-            except Exception as ex:
-                print("Error setting new video audio output selection:" + str(ex))
-        
-        except Exception as ex:
-            print("Error in set_audio_output: " + str(ex))
-        
-
         
 
     def save_persistent_data(self):
@@ -555,7 +552,7 @@ class AirportAdapter(Adapter):
 class AirportDevice(Device):
     """Airport device type."""
 
-    def __init__(self, adapter, audio_output_list, video_audio_output_list):
+    def __init__(self, adapter, audio_output_list):
         """
         Initialize the object.
         adapter -- the Adapter managing this device
@@ -579,7 +576,6 @@ class AirportDevice(Device):
         #self.connected = False
         
         self.audio_output_list = audio_output_list
-        self.video_audio_output_list = video_audio_output_list
         
         self.properties["state"] = AirportProperty(
                             self,
@@ -591,6 +587,16 @@ class AirportDevice(Device):
                                 'readOnly': False,
                             },
                             bool(self.adapter.persistent_data['state']))
+        
+        self.properties["screen"] = AirportProperty(
+                            self,
+                            "screen",
+                            {
+                                'title': "Wireless display",
+                                'type': 'boolean',
+                                'readOnly': False,
+                            },
+                            bool(self.adapter.persistent_data['screen']))
                            
 
         
@@ -617,18 +623,6 @@ class AirportDevice(Device):
                                     'enum': audio_output_list,
                                 },
                                 self.adapter.persistent_data['audio_output'])
-
-            if self.adapter.video:
-                self.properties["video audio output"] = AirportProperty(
-                                    self,
-                                    "video audio output",
-                                    {
-                                        'label': "Video audio output",
-                                        'type': 'string',
-                                        'enum': video_audio_output_list,
-                                    },
-                                    self.adapter.persistent_data['video_audio_output'])
-
 
         except Exception as ex:
             print("error adding properties: " + str(ex))
@@ -664,12 +658,11 @@ class AirportProperty(Property):
                 #self.device.adapter.set_radio_state(True) # If the user changes the station, we also play it.
                 #self.update(value)
 
-            if self.title == 'video audio output':
-                self.device.adapter.set_video_audio_output(str(value))
-
-
             if self.title == 'state':
                 self.device.adapter.set_state(bool(value))
+
+            if self.title == 'screen':
+                self.device.adapter.set_screen(bool(value))
 
             #if self.title == 'power':
             #    self.device.adapter.set_airport_state(bool(value))
@@ -702,9 +695,9 @@ def get_audio_controls():
     audio_controls = []
     
     aplay_result = run_command('aplay -l') 
+    if not aplay_result:
+        return audio_controls
     lines = aplay_result.splitlines()
-    device_id = 0
-    previous_card_id = 0
     for line in lines:
         if line.startswith( 'card ' ):
             
@@ -719,12 +712,13 @@ def get_audio_controls():
             except:
                 continue
             
-            card_id = int(line_a[5])
-            #print("card id = " + str(card_id))
-            
-            
-            if card_id != previous_card_id:
-                device_id = 0
+            # The numbers come from aplay itself, e.g. "card 1: Name [Full name], device 3: ..."
+            card_match = re.match(r"card (\d+):", line_a)
+            device_match = re.search(r"device (\d+):", line_b)
+            if card_match == None or device_match == None:
+                continue
+            card_id = int(card_match.group(1))
+            device_id = int(device_match.group(1))
             
             #print("device id = " + str(device_id))
             
@@ -744,8 +738,8 @@ def get_audio_controls():
             
             # Raspberry Pi 4
             human_device_name = human_device_name.replace("bcm2835 ALSA","Built-in headphone jack")
-            human_device_name = human_device_name.replace("bcm2835 IEC958/HDMI","Built-in video")
             human_device_name = human_device_name.replace("bcm2835 IEC958/HDMI1","Built-in video two")
+            human_device_name = human_device_name.replace("bcm2835 IEC958/HDMI","Built-in video")
             
             # Raspberry Pi 3
             human_device_name = human_device_name.replace("bcm2835 Headphones","Built-in headphone jack")
@@ -755,32 +749,24 @@ def get_audio_controls():
             #print("human device name = " + human_device_name)
             
             
+            # Use the first control that can change the playback volume, and ignore microphones
             control_name = 'none'
-            amixer_result = run_command('amixer -c ' + str(card_id) + ' scontrols') 
-            lines = amixer_result.splitlines()
-            if len(lines) > 0:
-                for line in lines:
-                    if "'" in line:
-                        #print("line = " + line)
-                        control_name = re.findall(r"'([^']+)'", line)[0]
-                        #print("control name = " + control_name)
-                        if control_name != 'mic':
+            amixer_result = run_command('amixer -c ' + str(card_id) + ' scontents')
+            if amixer_result:
+                candidate = 'none'
+                for amixer_line in amixer_result.splitlines():
+                    if amixer_line.startswith('Simple mixer control'):
+                        names = re.findall(r"'([^']+)'", amixer_line)
+                        candidate = names[0] if names else 'none'
+                    elif 'Capabilities:' in amixer_line:
+                        capabilities = amixer_line.split()
+                        if ('pvolume' in capabilities or 'volume' in capabilities) and not candidate.lower().startswith('mic'):
+                            control_name = candidate
                             break
-                        else:
-                            continue # in case the first control is 'mic', ignore it.
-                    else:
-                        control_name = 'none'
-                
-            if control_name == 'mic':
-                control_name = 'none'
             
             audio_controls.append({'card_id':card_id, 'device_id':device_id, 'simple_card_name':simple_card_name, 'full_card_name':str(full_card_name), 'full_device_name':str(full_device_name), 'human_device_name':str(human_device_name), 'control_name':str(control_name)}) # ,'controls':lines
 
 
-            if card_id == previous_card_id:
-                device_id += 1
-            
-            previous_card_id = card_id
 
     return audio_controls
 
