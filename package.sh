@@ -10,6 +10,8 @@ version=$(grep '"version"' manifest.json | cut -d: -f2 | cut -d\" -f2)
 echo "removing old files"
 rm -rf *.tgz *.sha256sum package SHA256SUMS lib
 
+ADDON_ARCH="$1"
+
 if [ -z "${ADDON_ARCH}" ]; then
   TARFILE_SUFFIX=
 else
